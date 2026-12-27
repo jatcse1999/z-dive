@@ -1,0 +1,21 @@
+[package]
+name = "zdive-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+zdive-core.workspace = true
+zdive-cursor.workspace = true
+zdive-providers.workspace = true
+zdive-uia.workspace = true
+zdive-voice.workspace = true
+chrono.workspace = true
+cozy-chess = "0.3.4"
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+windows.workspace = true

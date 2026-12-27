@@ -1,0 +1,16 @@
+[package]
+name = "zdive-voice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+zdive-core.workspace = true
+cpal.workspace = true
+libloading.workspace = true
+ort.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

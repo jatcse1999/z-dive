@@ -55,4 +55,3 @@ To publish a version, raise the number in `Cargo.toml` and run **Actions → Pub
 
 Zdive edition by **Jobayet Ahmmed**, e-Commerce Automation Engineer: [Facebook](https://www.facebook.com/jobayettushar99/) · [LinkedIn](https://www.linkedin.com/in/jobayettushar/) · [GitHub](https://github.com/jatcse1999/) · [WhatsApp](https://wa.me/8801300846741)
 
-Zdive builds on MIT-licensed open-source code by Ali Sharjeel. See [LICENSE](LICENSE).

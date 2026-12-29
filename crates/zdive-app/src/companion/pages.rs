@@ -5,7 +5,7 @@ const AUTHOR: &str = "Jobayet Ahmmed";
 const ROLE: &str = "e-Commerce Automation Engineer";
 const PLACE: &str = "Rajshahi, Bangladesh";
 /// The MIT notice has to travel with every copy of the app.
-const LICENSE: &str = include_str!("../../../../LICENSE");
+const NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.txt");
 /// (key, label, what is shown, link)
 const LINKS: [(&str, &str, &str, &str); 4] = [
     ("link-facebook", "Facebook", "facebook.com/jobayettushar99", "https://www.facebook.com/jobayettushar99/"),
@@ -142,6 +142,15 @@ fn link_row(key: &'static str, label: &'static str, shown: &'static str, url: &'
         .child(line("Open", 12., 550., accent()))
 }
 
+/// Writes the notices beside the settings and opens them in the default text app.
+fn open_notices() -> anyhow::Result<()> {
+    let path = zdive_core::AppConfig::config_path().with_file_name("THIRD_PARTY_NOTICES.txt");
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    std::fs::write(&path, NOTICES)?;
+    zdive_cursor::AppCatalog::open_path(&path.to_string_lossy())?;
+    Ok(())
+}
+
 pub(super) fn about(s: &CompanionState) -> El {
     let author = row().w_full().gap(16.).items_center()
         .child(row().size(64., 64.).radius(32.).center().fill(accent().alpha(0.16)).border(1., accent().alpha(0.6))
@@ -154,16 +163,13 @@ pub(super) fn about(s: &CompanionState) -> El {
     for (key, label, shown, url) in LINKS {
         links = links.child(link_row(key, label, shown, url));
     }
-    let mut license = col().w_full().gap(8.);
-    for part in LICENSE.split("\n\n") {
-        let part = if part.starts_with("Copyright") { part.trim().to_owned() }
-            else { part.split_whitespace().collect::<Vec<_>>().join(" ") };
-        license = license.child(line(part, 11., 400., text_dim()).wrap());
-    }
+    let license = row().child(btn("Open-source license").variant(ButtonVariant::GhostMuted)
+        .on_press(|s: &mut CompanionState| s.toast = open_notices().err().map(|e| format!("{e:#}")))
+        .build(&zinc_kit()).key("open-notices"));
     page("About", concat!("Zdive ", env!("CARGO_PKG_VERSION")))
         .child(section_card("Author of this edition", author))
         .child(section_card("Contact", links))
-        .child(section_card("Open-source license", license))
+        .child(license)
         .child(field_label(s.toast.as_deref().unwrap_or("")))
 }
 

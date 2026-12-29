@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-agent"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3889,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-app"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3924,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-cursor"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3958,7 +3958,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-providers"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-uia"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "zdive-voice"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "cpal",

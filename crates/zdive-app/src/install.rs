@@ -1,6 +1,7 @@
 //! Per-user, pinned voice pack. Download to staging and verify before publishing.
 use anyhow::{Context, Result, ensure};
-use zdive_core::VoiceConfig;
+use zdive_core::{SpeechEngineKind, VoiceConfig};
+use zdive_voice::tiny;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -25,20 +26,61 @@ pub fn models_folder() -> Result<PathBuf> {
 
 pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
     cfg.enabled = true;
+    cfg.engine = SpeechEngineKind::Full;
+    cfg.language = "en".into();
     cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();
     cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
 }
 
-/// Whisper large-v3-turbo for every language the fast English model does not know.
-const MULTILINGUAL: (&str, &str, u64, &str) = ("whisper-large-v3-turbo-Q5_K_M.gguf",
-    "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q5_K_M.gguf",
-    619628096, "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2");
+/// Bytes to download before `code` can be used.
+pub fn light_voice_bytes(code: &str) -> u64 {
+    let dir = zdive_core::config::light_voice_folder();
+    tiny::files_for(code).iter().filter(|f| !f.path(&dir).is_file()).map(|f| f.bytes).sum()
+}
 
-pub fn multilingual_path() -> Result<PathBuf> { Ok(models_folder()?.join(MULTILINGUAL.0)) }
+/// Downloads the light voice files `code` still needs, checks them and unpacks them.
+pub async fn download_light_voice(code: &str, mut progress: impl FnMut(u8)) -> Result<()> {
+    let dir = zdive_core::config::light_voice_folder();
+    tokio::fs::create_dir_all(&dir).await?;
+    let total = light_voice_bytes(code).max(1);
+    let mut before = 0;
+    for file in tiny::files_for(code) {
+        let dest = file.path(&dir);
+        if dest.is_file() { continue; }
+        let packed = dir.join(format!("{}.gz.part", file.name));
+        fetch(&packed, file.name, &file.url(), file.bytes, file.sha256,
+            |count| progress(((before + count) * 100 / total) as u8)).await?;
+        before += file.bytes;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let open = packed.with_extension("open");
+            let mut source = flate2::read::GzDecoder::new(std::fs::File::open(&packed)?);
+            std::io::copy(&mut source, &mut std::fs::File::create(&open)?)?;
+            std::fs::rename(open, dest)?;
+            std::fs::remove_file(packed)?;
+            Ok(())
+        }).await??;
+    }
+    Ok(())
+}
 
-pub async fn download_multilingual(progress: impl FnMut(u8)) -> Result<PathBuf> {
-    download_model(MULTILINGUAL, progress).await
+/// Frees the space of a language pack that no remaining language uses.
+pub fn remove_light_voice(code: &str, remaining: &[String]) {
+    let Some(pack) = tiny::pack_for(code) else { return };
+    if !remaining.iter().any(|c| tiny::pack_for(c).is_some_and(|p| p.name == pack.name)) {
+        let _ = std::fs::remove_file(pack.path(&zdive_core::config::light_voice_folder()));
+    }
+}
+
+/// Whether the recognizer chosen in `cfg` has its files.
+pub fn voice_ready(cfg: &VoiceConfig) -> bool {
+    match cfg.engine {
+        SpeechEngineKind::Light => {
+            let dir = zdive_core::config::light_voice_folder();
+            if cfg.language == "auto" { cfg.languages.iter().any(|c| tiny::installed(&dir, c)) } else { tiny::installed(&dir, &cfg.language) }
+        }
+        SpeechEngineKind::Full => Path::new(&cfg.stt_model_path).is_file() && Path::new(&cfg.transcribe_dll_path).is_file(),
+    }
 }
 
 /// Fast one-click download of just the pinned Moonshine Streaming Medium Q8_0 GGUF (282 MB)
@@ -54,35 +96,36 @@ async fn download_model(file: (&str, &str, u64, &str), mut progress: impl FnMut(
     let stage = dir.join(format!("{name}.part"));
     let dest = dir.join(name);
 
-    let client = reqwest::Client::builder()
-        .https_only(true)
+    let mut percent = 0;
+    fetch(&stage, name, url, size, hash, |count| {
+        let current = (count * 100 / size) as u8;
+        if current != percent { progress(current); percent = current; }
+    }).await?;
+    tokio::fs::rename(stage, &dest).await?;
+    Ok(dest)
+}
+
+/// Downloads `url` into `stage` and fails unless its size and SHA-256 are the pinned ones.
+async fn fetch(stage: &Path, name: &str, url: &str, size: u64, hash: &str, mut progress: impl FnMut(u64)) -> Result<()> {
+    let client = reqwest::Client::builder().https_only(true)
         .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(45))
-        .build()?;
+        .read_timeout(std::time::Duration::from_secs(45)).build()?;
     let mut response = client.get(url).send().await?.error_for_status()?;
-    let mut file = tokio::fs::File::create(&stage).await?;
+    let mut file = tokio::fs::File::create(stage).await?;
     let mut digest = Sha256::new();
     let mut count = 0u64;
-    let mut percent = 0u8;
     while let Some(bytes) = response.chunk().await? {
         count += bytes.len() as u64;
         ensure!(count <= size, "Unexpected size for {name}");
         digest.update(&bytes);
         file.write_all(&bytes).await?;
-        let current = ((count * 100) / size) as u8;
-        if current != percent {
-            progress(current);
-            percent = current;
-        }
+        progress(count);
     }
     file.flush().await?;
     drop(file);
-    ensure!(
-        count == size && format!("{:x}", digest.finalize()) == hash,
-        "Could not verify {name}. Retry the download."
-    );
-    tokio::fs::rename(stage, &dest).await?;
-    Ok(dest)
+    ensure!(count == size && format!("{:x}", digest.finalize()) == hash,
+        "Could not verify {name}. Retry the download.");
+    Ok(())
 }
 
 fn unpack(archive: &Path, root: &Path) -> Result<()> {
@@ -100,9 +143,6 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
 }
 
 pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
-    let client = reqwest::Client::builder().https_only(true)
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(45)).build()?;
     tokio::fs::create_dir_all(dir).await?;
     let total = FILES.iter().map(|f| f.2).sum::<u64>();
     let mut received = 0;
@@ -110,22 +150,10 @@ pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
     for (name, url, size, hash) in FILES {
         let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
-        let mut response = client.get(url).send().await?.error_for_status()?;
-        let mut file = tokio::fs::File::create(&stage).await?;
-        let mut digest = Sha256::new();
-        let mut count = 0;
-        while let Some(bytes) = response.chunk().await? {
-            count += bytes.len() as u64;
-            ensure!(count <= size, "Unexpected size for {name}");
-            digest.update(&bytes);
-            file.write_all(&bytes).await?;
+        fetch(&stage, name, url, size, hash, |count| {
             let current = ((received + count) * 100 / total) as u8;
             if current != percent { progress(current); percent = current; }
-        }
-        file.flush().await?;
-        drop(file);
-        ensure!(count == size && format!("{:x}", digest.finalize()) == hash,
-            "Could not verify {name}. Retry the download.");
+        }).await?;
         if name.ends_with(".whl") {
             let (source, root) = (stage.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
@@ -169,4 +197,21 @@ fn check_pack(path: &Path) -> Result<()> {
 fn verify_existing_pack() -> Result<()> {
     let path = PathBuf::from(std::env::var("ZDIVE_TEST_PACK")?);
     check_pack(&path)
+}
+
+/// Runs on the Windows build machine with real downloads: fetch two languages, then load them.
+#[tokio::test]
+#[ignore = "Downloads two light voice packs (about 80 MB)"]
+async fn verify_light_voice() -> Result<()> {
+    let mut cfg = VoiceConfig { language: "auto".into(), languages: vec!["en".into(), "bn".into()], ..Default::default() };
+    for code in ["en", "bn"] { download_light_voice(code, |_| {}).await?; }
+    ensure!(light_voice_bytes("bn") == 0 && voice_ready(&cfg));
+    let mut engine = zdive_voice::SpeechEngine::load(&cfg)?;
+    engine.begin_stream()?;
+    engine.feed_voiced(&vec![0.; 48_000], false)?;
+    ensure!(engine.finalize()?.is_empty());
+    assert_eq!(zdive_voice::VadEngine::for_config(&cfg, 512, 32).label(), "Silero Neural VAD (light)");
+    cfg.language = "ta".into();
+    ensure!(!voice_ready(&cfg));
+    Ok(())
 }

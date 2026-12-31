@@ -1,16 +1,15 @@
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::engine::SpeechEngine;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
-use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
+use crate::steerer::{classify_speech_signal, is_stop_phrase, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
 use zdive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -19,6 +18,8 @@ use std::time::{Duration, Instant};
 pub struct VoiceUiState {
     pub ready: bool,
     pub listening: bool,
+    /// Speech is typed into the focused app instead of starting a task.
+    pub dictating: bool,
     pub mic_name: String,
     pub backend_label: String,
     pub partial_transcript: String,
@@ -26,6 +27,34 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+}
+
+type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Dictation state shared by the shortcut and the microphone thread.
+#[derive(Clone, Default)]
+struct Dictation {
+    on: Arc<AtomicBool>,
+    /// The microphone was already on for tasks, so leave it on afterwards.
+    resume: Arc<AtomicBool>,
+    sink: Arc<RwLock<Option<TextSink>>>,
+}
+
+impl Dictation {
+    fn deliver(&self, text: &str) {
+        let text = text.trim();
+        let sink = self.sink.read().clone();
+        if let (Some(sink), false) = (sink, text.is_empty()) {
+            // Chinese, Japanese and Thai are written without spaces between sentences.
+            let joined = text.chars().last().is_some_and(|c| matches!(c as u32, 0x0E00..=0x0EFF | 0x3000..=0x9FFF | 0xFF00..=0xFFEF));
+            sink(&if joined { text.to_owned() } else { format!("{text} ") });
+        }
+    }
+}
+
+fn ends_dictation(text: &str) -> bool {
+    let clean = text.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || c == '।').to_lowercase();
+    matches!(clean.as_str(), "stop dictation" | "end dictation" | "stop typing" | "লেখা বন্ধ করো" | "लिखना बंद करो")
 }
 
 enum VoiceCmd {
@@ -87,6 +116,7 @@ pub struct VoiceEngine {
     listening_flag: Arc<AtomicBool>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
+    dictation: Dictation,
 }
 
 impl VoiceEngine {
@@ -104,10 +134,12 @@ impl VoiceEngine {
         let flag_bg = Arc::clone(&listening_flag);
         let corr_bg = corrector.clone();
         let guard_bg = speech_guard.clone();
+        let dictation = Dictation::default();
+        let dictation_bg = dictation.clone();
         std::thread::Builder::new()
             .name("zdive-voice-worker".into())
             .spawn(move || {
-                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg, corr_bg, guard_bg);
+                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg, corr_bg, guard_bg, dictation_bg);
             })
             .ok();
 
@@ -117,6 +149,7 @@ impl VoiceEngine {
             listening_flag,
             corrector,
             speech_guard,
+            dictation,
         }
     }
 
@@ -137,7 +170,31 @@ impl VoiceEngine {
         let _ = self.tx.send(VoiceCmd::StartListening);
     }
 
+    /// Receives each finished sentence while dictation is on.
+    pub fn set_dictation_sink(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
+        *self.dictation.sink.write() = Some(Arc::new(sink));
+    }
+
+    pub fn is_dictating(&self) -> bool { self.dictation.on.load(Ordering::SeqCst) }
+
+    /// Turns dictation on or off and returns whether it is on now. Needs an installed voice pack.
+    pub fn toggle_dictation(&self) -> bool {
+        if self.is_dictating() {
+            self.dictation.on.store(false, Ordering::SeqCst);
+            if !self.dictation.resume.load(Ordering::SeqCst) { self.stop_listening(); }
+        } else if self.ui_state.read().ready {
+            self.dictation.resume.store(self.is_listening(), Ordering::SeqCst);
+            self.dictation.on.store(true, Ordering::SeqCst);
+            self.start_listening();
+        }
+        let on = self.is_dictating();
+        self.ui_state.write().dictating = on;
+        on
+    }
+
     pub fn stop_listening(&self) {
+        self.dictation.on.store(false, Ordering::SeqCst);
+        self.ui_state.write().dictating = false;
         self.listening_flag.store(false, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::StopListening);
     }
@@ -179,11 +236,12 @@ fn run_voice_worker(
     listening_flag: Arc<AtomicBool>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
+    dictation: Dictation,
 ) {
     let mut cfg = cfg;
     loop {
         let Some(next) =
-            run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag, &corrector, &speech_guard)
+            run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag, &corrector, &speech_guard, &dictation)
         else {
             break;
         };
@@ -191,6 +249,7 @@ fn run_voice_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_config(
     cfg: &VoiceConfig,
     hub: &SteeringHub,
@@ -199,6 +258,7 @@ fn run_with_config(
     listening_flag: &Arc<AtomicBool>,
     corrector: &ContextSpeechCorrector,
     speech_guard: &SpeechFeedbackGuard,
+    dictation: &Dictation,
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
@@ -207,17 +267,11 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<SpeechEngine> = None;
     if cfg.enabled {
-        match TranscribeEngine::load(
-            Path::new(&cfg.transcribe_dll_path),
-            Path::new(&cfg.stt_model_path),
-            cfg.n_threads,
-            cfg.use_vulkan,
-            &cfg.language,
-        ) {
+        match SpeechEngine::load(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = eng.label();
                 tracing::info!("Local STT ready: {}", label);
                 let mut st = ui.write();
                 st.ready = true;
@@ -239,8 +293,8 @@ fn run_with_config(
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = VadEngine::load_or_fallback(
-        Path::new(&cfg.vad_model_path),
+    let mut vad = VadEngine::for_config(
+        cfg,
         cfg.vad_silence_ms.clamp(380, 1100),
         32,
     );
@@ -281,6 +335,7 @@ fn run_with_config(
                 corrector,
                 &speaker_verifier,
                 speech_guard,
+                dictation,
             );
 
             stt.reset();
@@ -430,7 +485,7 @@ fn build_resampled_input_stream(
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut SpeechEngine,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,
@@ -442,6 +497,7 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    dictation: &Dictation,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
@@ -478,6 +534,9 @@ fn run_continuous_listening(
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
+    // Fixed when an utterance starts, so switching mid-sentence never turns half of it into a task.
+    let mut dictating = false;
+    let contextual_correction = contextual_correction && stt.acts_early();
 
     while listening_flag.load(Ordering::SeqCst) {
         let mut switch_now = false;
@@ -530,6 +589,7 @@ fn run_continuous_listening(
                     speech_guard.cancel_on_barge_in();
                     stt.begin_stream()?;
                     stream_active = true;
+                    dictating = dictation.on.load(Ordering::SeqCst);
                     utterance = crate::steerer::next_session();
                     utterance_onset_ms = Some(now_ms);
                     utterance_pcm.clear();
@@ -578,7 +638,9 @@ fn run_continuous_listening(
                     ui.write().partial_transcript = last_partial.clone();
 
                     // Instant voice abort command while an agent task is running (bypasses speaker & echo filters)
-                    if is_cancel_command(&last_partial) {
+                    if dictating || !stt.acts_early() {
+                        // Shown live, acted on once the sentence is finished.
+                    } else if is_stop_phrase(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
@@ -586,12 +648,13 @@ fn run_continuous_listening(
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Discard the rest of an utterance interrupted by Stop.
                     } else {
+                        let live = stt.steady(&last_partial);
                         let corrected_out = if contextual_correction {
-                            corrector.correct(&last_partial)
+                            corrector.correct(&live)
                         } else {
                             crate::corrector::CorrectionOutcome {
-                                raw_transcript: last_partial.clone(),
-                                corrected: last_partial.clone(),
+                                raw_transcript: live.to_string(),
+                                corrected: live.to_string(),
                                 applied_replacements: Vec::new(),
                             }
                         };
@@ -671,8 +734,21 @@ fn run_continuous_listening(
                     final_text.trim().to_string()
                 };
 
-                if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
-                    let is_stop = is_cancel_command(&chosen_raw);
+                if dictating {
+                    {
+                        let mut st = ui.write();
+                        st.last_heard = chosen_raw.clone();
+                        st.partial_transcript.clear();
+                    }
+                    if ends_dictation(&chosen_raw) {
+                        dictation.on.store(false, Ordering::SeqCst);
+                        ui.write().dictating = false;
+                        if !dictation.resume.load(Ordering::SeqCst) { listening_flag.store(false, Ordering::SeqCst); }
+                    } else {
+                        dictation.deliver(&chosen_raw);
+                    }
+                } else if !chosen_raw.is_empty() && (!stt.acts_early() || !is_filler_noise(&chosen_raw)) {
+                    let is_stop = is_stop_phrase(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
                     let corr = if contextual_correction {
@@ -739,17 +815,13 @@ fn run_continuous_listening(
     }
 
     drop(stream);
+    // The shortcut was pressed right after the last word: that sentence still counts.
+    if stream_active && dictating {
+        if let Ok(text) = stt.finalize() {
+            if !ends_dictation(&text) { dictation.deliver(&text); }
+        }
+    }
     Ok(exit_reason)
-}
-
-fn is_cancel_command(text: &str) -> bool {
-    let clean: String = text
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .trim()
-        .to_ascii_lowercase();
-    matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
 }
 
 fn same_transcript(a: &str, b: &str) -> bool {
@@ -786,7 +858,7 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
     let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
 
-    let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
+    let mut vad = VadEngine::for_config(&cfg, 512, 32);
     let mut acc = Vec::new();
     let mut total_samples = 0usize;
     let mut peak_rms = 0.0f32;
@@ -831,4 +903,25 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         voiced_frames,
         total_frames
     ))
+}
+
+#[test]
+fn stop_is_understood_in_other_languages() {
+    for line in ["Stop.", "থামো।", "रुको!", "¡Detente!", "停止。"] { assert!(is_stop_phrase(line), "{line}"); }
+    assert!(!is_stop_phrase("নোটপ্যাড বন্ধ করো"));
+    assert!(ends_dictation("Stop dictation."));
+    assert!(!ends_dictation("Please stop dictation at noon."));
+}
+
+#[test]
+fn dictated_sentences_are_joined_the_way_the_language_writes_them() {
+    let dictation = Dictation::default();
+    let typed = Arc::new(RwLock::new(String::new()));
+    let out = typed.clone();
+    *dictation.sink.write() = Some(Arc::new(move |t: &str| out.write().push_str(t)));
+    dictation.deliver(" আমি বাজারে যাব। ");
+    dictation.deliver("");
+    dictation.deliver("你好。");
+    dictation.deliver("再见。");
+    assert_eq!(*typed.read(), "আমি বাজারে যাব। 你好。再见。");
 }

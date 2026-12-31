@@ -429,6 +429,8 @@ impl TranscribeEngine {
         &self.model_label
     }
 
+    pub fn is_english(&self) -> bool { self._lang_cstr.as_bytes() == b"en" }
+
     fn uses_windowed_run(&self) -> bool {
         matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::Whisper)
             && self.fn_run.is_some()

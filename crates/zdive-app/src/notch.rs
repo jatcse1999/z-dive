@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const HOTKEY_LENS_ID: i32 = 0xBD03;
+const HOTKEY_DICTATE_ID: i32 = 0xBD04;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 0xBD02;
@@ -77,6 +78,7 @@ const REBIND: u32 = WM_APP + 19;
 const WAKE: u32 = WM_APP + 18;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DICTATE_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -134,6 +136,7 @@ struct NotchRows<'a> {
     compact: bool,
     running: bool,
     listening: bool,
+    dictating: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,9 +275,9 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             return Err(anyhow!("CreateWindowExW for Dynamic Notch returned null"));
         }
 
-        let (hotkey_str, lens_hotkey_str) = {
+        let (hotkey_str, lens_hotkey_str, dictate_hotkey_str) = {
             let c = shared.config.read();
-            (c.hotkeys.toggle_notch.clone(), c.hotkeys.dive_lens.clone())
+            (c.hotkeys.toggle_notch.clone(), c.hotkeys.dive_lens.clone(), c.hotkeys.dictation.clone())
         };
         if let Ok((mods, vk)) = parse_hotkey(&hotkey_str) {
             if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
@@ -290,6 +293,14 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                 LENS_KEY_ACTIVE.store(true, Ordering::Release);
             } else {
                 tracing::debug!("Dive Lens shortcut {lens_hotkey_str} unavailable.");
+            }
+        }
+
+        if let Ok((mods, vk)) = parse_hotkey(&dictate_hotkey_str) {
+            if RegisterHotKey(hwnd, HOTKEY_DICTATE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+                DICTATE_KEY_ACTIVE.store(true, Ordering::Release);
+            } else {
+                tracing::warn!("Dictation shortcut {dictate_hotkey_str} unavailable.");
             }
         }
 
@@ -324,6 +335,9 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let _ = UnregisterHotKey(hwnd, ACTIVE_KEY.swap(0, Ordering::AcqRel));
         if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
             let _ = UnregisterHotKey(hwnd, HOTKEY_LENS_ID);
+        }
+        if DICTATE_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_DICTATE_ID);
         }
         let _ = DestroyWindow(hwnd);
     }
@@ -381,6 +395,9 @@ unsafe extern "system" fn notch_wnd_proc(
             if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
                 let _ = unsafe { UnregisterHotKey(hwnd, HOTKEY_LENS_ID) };
             }
+            if DICTATE_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
+                let _ = unsafe { UnregisterHotKey(hwnd, HOTKEY_DICTATE_ID) };
+            }
             remove_tray_icon(hwnd);
             LRESULT(0)
         }
@@ -407,6 +424,8 @@ unsafe extern "system" fn notch_wnd_proc(
                 toggle_mic(hwnd);
             } else if id == HOTKEY_LENS_ID {
                 trigger_dive_lens_point(hwnd);
+            } else if id == HOTKEY_DICTATE_ID {
+                toggle_dictation(hwnd);
             }
             LRESULT(0)
         }
@@ -581,6 +600,26 @@ fn toggle_mic(hwnd: HWND) {
         }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
+    }
+}
+
+/// Types speech into the focused app. Not while a task runs: both would use the keyboard.
+fn toggle_dictation(hwnd: HWND) {
+    if let Some(st) = state_slot().lock().as_mut() {
+        if st.shared.harness.status().running && !st.shared.voice.is_dictating() { return; }
+        st.shared.voice.toggle_dictation();
+        st.mic_until = Some(Instant::now() + Duration::from_millis(1400));
+        st.last_tick = Instant::now();
+        ensure_timer(hwnd, st, true);
+    }
+}
+
+/// Waits until the shortcut's keys are up: letters typed while Alt is held would act as menu shortcuts.
+pub fn wait_for_modifiers() {
+    const KEYS: [i32; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C]; // Shift, Ctrl, Alt, both Windows keys
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end && KEYS.iter().any(|k| unsafe { GetAsyncKeyState(*k) } < 0) {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -995,6 +1034,7 @@ fn tick_notch_animation(hwnd: HWND) {
             compact,
             running: live.running,
             listening,
+            dictating: voice.dictating,
         };
         let target_extra = if !st.expanded {
             0.0
@@ -1118,6 +1158,7 @@ fn render_and_present(hwnd: HWND) {
         compact,
         running: live.running,
         listening,
+        dictating: voice.dictating,
     };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
     if let Some(frame) = paint_notch(
@@ -1208,7 +1249,7 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         return (CompactPhase::NetworkAlert, net, String::new());
     }
     if rows.listening {
-        return (CompactPhase::Listening, "Listening", String::new());
+        return (CompactPhase::Listening, if rows.dictating { "Dictating" } else { "Listening" }, String::new());
     }
     if !rows.output.trim().is_empty() {
         return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
@@ -1814,7 +1855,7 @@ fn paint_notch(
     } else if let Some(net_badge) = rows.network_badge {
         (net_badge.to_string(), 1usize)
     } else if rows.listening {
-        ("Listening".to_string(), 0)
+        (if rows.dictating { "Dictating" } else { "Listening" }.to_string(), 0)
     } else {
         (String::new(), 0)
     };
@@ -2036,11 +2077,13 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         compact: true,
         running: false,
         listening: true,
+        dictating: false,
     };
     let (p, lbl, _) = resolve_compact_phase(&base);
     assert!(p == CompactPhase::Listening && lbl == "Listening");
 
     assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1, "Muted");
+    assert_eq!(resolve_compact_phase(&NotchRows { dictating: true, ..base }).1, "Dictating");
     let retry = NotchRows {
         running: true,
         activity: Activity::Thinking,
@@ -2388,6 +2431,7 @@ pub fn preview(path: &str) -> Result<()> {
         compact: false,
         running: false,
         listening: true,
+        dictating: false,
     };
     // Render detailed 4-row preview
     paint_notch(
@@ -2429,6 +2473,7 @@ pub fn preview(path: &str) -> Result<()> {
                 compact: true,
                 speaking: true,
                 listening: true,
+                dictating: false,
                 running: false,
                 speech: "open youtube and go to mrbeast",
                 output: "",
@@ -2442,6 +2487,7 @@ pub fn preview(path: &str) -> Result<()> {
                 compact: true,
                 speaking: false,
                 listening: true,
+                dictating: false,
                 running: false,
                 speech: "Listening…",
                 output: "",
@@ -2456,6 +2502,7 @@ pub fn preview(path: &str) -> Result<()> {
                 activity: Activity::StartingCli,
                 cli_startup: Some("Starting agy acp…"),
                 listening: false,
+                dictating: false,
                 running: false,
                 output: "",
                 ..rows
@@ -2468,6 +2515,7 @@ pub fn preview(path: &str) -> Result<()> {
                 compact: true,
                 running: true,
                 listening: false,
+                dictating: false,
                 network_badge: Some("Offline - retrying 2/3"),
                 ..rows
             },
@@ -2517,6 +2565,7 @@ pub fn preview(path: &str) -> Result<()> {
                 activity: Activity::Idle,
                 running: false,
                 listening: false,
+                dictating: false,
                 show_compact_output: true,
                 output: "Calculator shows 25 × 4 = 100. Ready for your next command whenever you want.",
                 ..rows

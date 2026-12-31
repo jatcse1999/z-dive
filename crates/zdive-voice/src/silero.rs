@@ -9,11 +9,9 @@ use std::sync::OnceLock;
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
 fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
-    let local_app_data = std::env::var("LOCALAPPDATA")
-        .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let candidates = [
         model.with_file_name("onnxruntime.dll"),
-        PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
         PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
     ];
     candidates.into_iter().find(|p| p.is_file())
@@ -38,7 +36,7 @@ fn ensure_ort_env(model: &Path) -> Result<Environment> {
 }
 
 /// Real neural Silero VAD (`silero_vad.onnx`) running locally on CPU via `onnxruntime.dll`.
-/// Matches LocalJarvis's exact 512-sample (32ms @ 16kHz) streaming inference with 64-sample context
+/// Uses 512-sample (32ms @ 16kHz) streaming inference with 64-sample context
 /// and `[2, 1, 128]` recurrent state, cleanly rejecting USB mic hum & fan noise while catching
 /// natural speech at `p >= 0.50`.
 pub struct SileroVad {
@@ -146,14 +144,58 @@ impl SileroVad {
     }
 }
 
+/// The same Silero network run by tinyasr, so the light voice pack needs no ONNX Runtime.
+pub struct LightVad {
+    net: tinyasr::Vad,
+    state: tinyasr::VadState,
+    in_speech: bool,
+    silence_frames: usize,
+    silence_limit_frames: usize,
+}
+
+impl LightVad {
+    pub fn load(model_path: &Path, silence_ms: u64, frame_ms: u64) -> Result<Self> {
+        let net = tinyasr::Vad::from_onnx(&std::fs::read(model_path)?).map_err(|e| anyhow!("{e}"))?;
+        Ok(Self { net, state: tinyasr::VadState::new(), in_speech: false, silence_frames: 0,
+            silence_limit_frames: ((silence_ms / frame_ms.max(1)).max(12)) as usize })
+    }
+
+    fn process(&mut self, frame: &[f32]) -> (bool, f32, f32, bool) {
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
+        let prob = self.net.chunk(&mut self.state, frame);
+        let voiced = prob >= 0.53;
+        self.silence_frames = if voiced { 0 } else { self.silence_frames + 1 };
+        let ended = self.in_speech && self.silence_frames >= self.silence_limit_frames;
+        self.in_speech = (voiced || self.in_speech) && !ended;
+        (voiced, rms, prob, ended)
+    }
+
+    fn reset_utterance(&mut self) {
+        self.in_speech = false;
+        self.silence_frames = 0;
+    }
+}
+
 /// Unified VAD that uses neural `SileroVad` whenever `silero_vad.onnx` + `onnxruntime.dll` are
 /// available, and falls back to `SimpleVad` otherwise.
 pub enum VadEngine {
     Silero(SileroVad),
+    Light(LightVad),
     Fallback(SimpleVad),
 }
 
 impl VadEngine {
+    pub fn for_config(cfg: &zdive_core::VoiceConfig, silence_ms: u64, frame_ms: u64) -> Self {
+        if cfg.engine == zdive_core::SpeechEngineKind::Light {
+            let model = crate::tiny::SHARED[0].path(&zdive_core::config::light_voice_folder());
+            match LightVad::load(&model, silence_ms, frame_ms) {
+                Ok(v) => return Self::Light(v),
+                Err(e) => tracing::warn!("Light VAD unavailable: {e:#}"),
+            }
+        }
+        Self::load_or_fallback(Path::new(&cfg.vad_model_path), silence_ms, frame_ms)
+    }
+
     pub fn load_or_fallback(vad_model_path: &Path, silence_ms: u64, frame_ms: u64) -> Self {
         match SileroVad::load(vad_model_path, silence_ms, frame_ms) {
             Ok(s) => {
@@ -170,6 +212,7 @@ impl VadEngine {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Silero(_) => "Silero Neural VAD",
+            Self::Light(_) => "Silero Neural VAD (light)",
             Self::Fallback(_) => "Adaptive RMS VAD",
         }
     }
@@ -177,6 +220,7 @@ impl VadEngine {
     pub fn reset(&mut self) {
         match self {
             Self::Silero(s) => s.reset(),
+            Self::Light(v) => { v.state = tinyasr::VadState::new(); v.reset_utterance(); }
             Self::Fallback(f) => f.reset(),
         }
     }
@@ -184,6 +228,7 @@ impl VadEngine {
     pub fn reset_utterance(&mut self) {
         match self {
             Self::Silero(s) => s.reset_utterance(),
+            Self::Light(v) => v.reset_utterance(),
             Self::Fallback(f) => f.reset_utterance(),
         }
     }
@@ -191,6 +236,7 @@ impl VadEngine {
     pub fn silence_limit_frames(&self) -> usize {
         match self {
             Self::Silero(s) => s.silence_limit_frames(),
+            Self::Light(v) => v.silence_limit_frames,
             Self::Fallback(f) => f.silence_limit_frames(),
         }
     }
@@ -205,6 +251,7 @@ impl VadEngine {
                     (false, 0.0, 0.0, false)
                 }
             },
+            Self::Light(v) => v.process(frame),
             Self::Fallback(f) => {
                 let (v, rms, ended) = f.process(frame);
                 (v, rms, if v { 1.0 } else { 0.0 }, ended)

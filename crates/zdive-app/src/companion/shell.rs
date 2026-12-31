@@ -102,12 +102,28 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
             .on_press(move |s: &mut CompanionState| s.goal_edit = TextEdit::new(sample))
             .child(text(sample).font(inter_style(12., 500.).lh(16.)).color(text_muted())), 4 + i));
     }
+    let mut saved = row().flex_wrap().justify_center().gap(8.).max_w(760.);
+    for (i, task) in s.cfg_snapshot.saved_tasks.iter().enumerate() {
+        let (run, drop) = (task.clone(), task.clone());
+        saved = saved.child(rise(row().key(format!("saved-{i}")).gap(8.).px(14.).py(8.).radius(17.).items_center()
+            .fill(accent().alpha(0.12)).border(1., accent().alpha(0.35))
+            .child(row().gap(8.).items_center().hover_scale(1.03).press_scale(0.96)
+                .on_press(move |s: &mut CompanionState| s.run_task(&run))
+                .child(icon(&ICON_BOLT, 12.).color(accent()))
+                .child(rune::text(truncate(task, 46)).font(inter_style(12.5, 600.).lh(16.)).color(text_primary())))
+            .child(row().size(18., 18.).radius(9.).center().role("button").label("Remove").hover(bg_hover())
+                .on_press(move |s: &mut CompanionState| s.toggle_saved(&drop))
+                .child(rune::text("×").font(inter_style(13., 600.).lh(16.)).color(text_muted()))), 4 + i));
+    }
+    let mut below = col().items_center().gap(10.);
+    if !s.cfg_snapshot.saved_tasks.is_empty() { below = below.child(saved); }
+    let below = below.child(chips);
     col().key("home").w_full().grow(1.).shrink().min_h(0.).center().px(28.)
         .child(rise(orb(s), 0))
         .child(rise(text(title).font(big_style(34., 700.).lh(44.)).color(text_primary()), 1).mt(8.))
         .child(rise(rune::text(hint).font(inter_style(13.5, 450.).lh(20.)).color(text_muted()), 2).mt(4.))
         .child(rise(build_top_composer(s, k).max_w(760.), 3).mt(10.))
-        .child(chips)
+        .child(below)
 }
 
 pub(super) fn composer_button(ic: &'static Icon, label: &'static str, key: &'static str, fill: Color, ink: Color,
@@ -150,9 +166,11 @@ pub(super) fn step(id: &str, order: usize, last: bool, kind: &'static str, body:
             .child(rune::text(body.to_owned()).wrap().font(inter_style(14.5, 470.).lh(21.)).color(text_primary()))), order)
 }
 
-pub(super) fn history(s: &CompanionState) -> El {
+pub(super) fn history(s: &CompanionState, k: &Kit) -> El {
     let mut grid = row().w_full().flex_wrap().gap(14.);
-    for (i, run) in s.runs.iter().rev().take(40).enumerate() {
+    let earlier = s.past_runs.iter().filter(|p| !s.runs.iter().any(|r| r.run_id == p.run_id));
+    let runs: Vec<_> = s.runs.iter().rev().chain(earlier.rev()).take(60).collect();
+    for (i, run) in runs.iter().enumerate() {
         let id = run.run_id.clone();
         let (state, ink) = match run.success { Some(true) => ("Completed", accent()), Some(false) => ("Stopped", danger()), None => ("Running", warm()) };
         grid = grid.child(rise(col().key(format!("run-{}", run.run_id)).w(320.).h(132.).px(18.).py(18.).radius(22.).fill(bg_surface())
@@ -163,12 +181,29 @@ pub(super) fn history(s: &CompanionState) -> El {
                 .child(el().size(8., 8.).radius(4.).fill(ink))
                 .child(text(state).font(inter_style(11.5, 600.).lh(15.)).color(ink))
                 .child(el().grow(1.))
-                .child(rune::text(format!("{:.1} s", run.total_ms.unwrap_or(0) as f64 / 1000.)).font(inter_style(11.5, 500.).lh(15.)).color(text_dim()))), i));
+                .child(rune::text(format!("{}  ·  {:.1} s", when(run), run.total_ms.unwrap_or(0) as f64 / 1000.)).font(inter_style(11.5, 500.).lh(15.)).color(text_dim()))), i));
     }
-    let body = if s.runs.is_empty() {
+    let body = if runs.is_empty() {
         col().w_full().h(260.).center().gap(6.)
             .child(text("Nothing here yet").font(inter_style(17., 620.).lh(24.)).color(text_primary()))
-            .child(text("Your tasks from this session will appear here.").font(inter_style(13., 450.).lh(19.)).color(text_muted()))
+            .child(text("Your finished tasks will appear here.").font(inter_style(13., 450.).lh(19.)).color(text_muted()))
     } else { grid };
-    pages::page("History", "Tasks from this session. Click one to see its steps.").child(body)
+    let keep = s.cfg_snapshot.keep_history;
+    let tools = row().w_full().gap(10.).items_center()
+        .child(btn(if keep { "Keep history: on" } else { "Keep history: off" })
+            .on_press(|s: &mut CompanionState| {
+                s.cfg_snapshot.keep_history = !s.cfg_snapshot.keep_history;
+                s.commit_config(true);
+            }).build(k).key("keep-history"))
+        .child(btn("Clear earlier tasks").variant(ButtonVariant::GhostMuted).disabled(s.past_runs.is_empty())
+            .on_press(|s: &mut CompanionState| s.clear_history()).build(k).key("clear-history"))
+        .child(text("Saved only on this PC.").font(inter_style(12., 430.).lh(17.)).color(text_dim()));
+    pages::page("History", "Your tasks. Click one to see its steps.").child(tools).child(body)
+}
+
+/// Local time for today's tasks, the date for older ones.
+fn when(run: &RunTrace) -> String {
+    let at = run.started_at.with_timezone(&chrono::Local);
+    let today = at.date_naive() == chrono::Local::now().date_naive();
+    at.format(if today { "%H:%M" } else { "%d %b, %H:%M" }).to_string()
 }

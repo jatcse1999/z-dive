@@ -1,13 +1,14 @@
 mod accounts;
 mod pages;
 mod shell;
+use zdive_voice::tiny;
 use crate::i18n::tr;
 use zdive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
 };
 use zdive_core::{
-    moonshine_medium_installed, AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace,
+    moonshine_medium_installed, SpeechEngineKind, AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use zdive_providers::{
@@ -162,7 +163,10 @@ pub struct CompanionState {
     network_summary: Option<String>,
     cli_startup: Option<String>,
     active_lens_label: Option<String>,
-    moonshine_installed: bool,
+    /// Tasks from earlier launches.
+    past_runs: Vec<RunTrace>,
+    all_voices: bool,
+    voice_installed: bool,
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
@@ -226,7 +230,9 @@ impl CompanionState {
             network_summary: None,
             cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
             active_lens_label: None,
-            moonshine_installed: moonshine_medium_installed(),
+            past_runs: crate::history::load(),
+            all_voices: false,
+            voice_installed: crate::install::voice_ready(&cfg.voice),
             live_word_steer: true,
             text_session: zdive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
@@ -357,7 +363,9 @@ impl CompanionState {
             network_summary: Some("Online · 24 ms".into()),
             cli_startup: None,
             active_lens_label: None,
-            moonshine_installed: true,
+            past_runs: Vec::new(),
+            all_voices: false,
+            voice_installed: true,
             live_word_steer: true,
             text_session: zdive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
@@ -385,7 +393,7 @@ impl CompanionState {
                 running: false,
                 step: 2,
                 goal: "open youtube and go to mrbeast".into(),
-                status_text: "Ready · Moonshine Medium Streaming · Alt+Shift+Space".into(),
+                status_text: "Ready · Alt+Shift+Space".into(),
                 last_run_id: None,
                 thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
                 tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
@@ -396,9 +404,10 @@ impl CompanionState {
             },
             voice_ui: VoiceUiState {
                 ready: true,
+                dictating: false,
                 listening: true,
                 mic_name: "Microphone (Brio 105)".into(),
-                backend_label: "Moonshine Medium Streaming (0.6.0)".into(),
+                backend_label: "Light voice (English)".into(),
                 partial_transcript: String::new(),
                 last_heard: "open youtube and go to mrbeast".into(),
                 rms_level: 0.012,
@@ -420,7 +429,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
+                    executable_path: Some(r"C:\Users\you\AppData\Local\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
                     login_command: "agy acp --login".into(),
                     supports_effort: true,
@@ -457,7 +466,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
+                    executable_path: Some(r"C:\Users\you\AppData\Roaming\npm\codex.cmd".into()),
                     protocol: "codex exec".into(),
                     login_command: "codex login".into(),
                     supports_effort: true,
@@ -480,7 +489,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
+                    executable_path: Some(r"C:\Users\you\AppData\Roaming\npm\claude.cmd".into()),
                     protocol: "stream-json".into(),
                     login_command: "claude auth login".into(),
                     supports_effort: true,
@@ -693,27 +702,9 @@ impl CompanionState {
                 match result {
                     Ok((Some(dir), _)) => {
                         crate::install::configure(&mut s.cfg_snapshot.voice, &dir);
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        s.reload_voice();
                     }
-                    Ok((None, Some(model_path))) => {
-                        s.cfg_snapshot.voice.enabled = true;
-                        s.cfg_snapshot.voice.stt_model_path = model_path.to_string_lossy().into_owned();
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
-                    }
+                    Ok((None, Some(_))) => s.use_moonshine(),
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
                 }
@@ -721,49 +712,105 @@ impl CompanionState {
         });
     }
 
-    /// Switches the speech model. English uses the fast streaming model, the rest the Whisper pack.
-    fn set_speech_language(&mut self, code: &str) {
-        self.cfg_snapshot.voice.language = code.to_owned();
-        let voice = &mut self.cfg_snapshot.voice;
-        if code == "en" {
-            if let Some(model) = zdive_core::config::find_moonshine_medium() { voice.stt_model_path = model; }
-        } else {
-            match crate::install::multilingual_path() {
-                Ok(path) if path.is_file() => voice.stt_model_path = path.to_string_lossy().into_owned(),
-                _ => {
-                    self.toast = Some(tr("Download the multilingual voice pack first.").into_owned());
-                    self.commit_config(false);
-                    return;
-                }
-            }
-        }
-        self.commit_config(true);
-        if let Some(d) = &self.deps {
-            d.voice.reload(self.cfg_snapshot.voice.clone());
-            self.voice_ui.last_error = None;
-        }
+    /// The language offered first: the one in use, else the app's own language, else English.
+    fn suggested_voice(&self) -> &'static str {
+        let cfg = &self.cfg_snapshot;
+        [cfg.voice.language.as_str(), cfg.ui_language.as_str()].into_iter().filter(|c| *c != "en")
+            .find_map(|c| tiny::LANGUAGES.iter().find(|l| l.code == c)).map_or("en", |l| l.code)
     }
 
-    fn install_multilingual(&mut self) {
-        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+    /// Uses `code` (or `auto`) for speech, downloading its light pack first when needed.
+    fn choose_voice(&mut self, code: &str) {
         if self.installing.is_some() { return; }
+        if code == "auto" || crate::install::light_voice_bytes(code) == 0 {
+            self.use_light_voice(code);
+            return;
+        }
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         self.installing = Some(0);
         self.setup_error = None;
+        let code = code.to_owned();
         deps.runtime.spawn(async move {
-            let result = crate::install::download_multilingual(|percent| {
+            let mut shown = 0;
+            let result = crate::install::download_light_voice(&code, |percent| if percent != shown {
+                shown = percent;
                 handle.update(move |s, _| { s.installing = Some(percent); });
             }).await;
             handle.update(move |s, _| {
                 s.installing = None;
                 match result {
-                    Ok(_) => {
-                        let code = s.cfg_snapshot.voice.language.clone();
-                        s.set_speech_language(if code == "en" { "auto" } else { &code });
-                    }
+                    Ok(()) => s.use_light_voice(&code),
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
                 }
             });
         });
+    }
+
+    fn use_light_voice(&mut self, code: &str) {
+        let voice = &mut self.cfg_snapshot.voice;
+        voice.enabled = true;
+        voice.engine = SpeechEngineKind::Light;
+        voice.language = code.to_owned();
+        if code != "auto" && !voice.languages.iter().any(|c| c == code) { voice.languages.push(code.to_owned()); }
+        self.reload_voice();
+    }
+
+    fn remove_voice(&mut self, code: &str) {
+        let voice = &mut self.cfg_snapshot.voice;
+        voice.languages.retain(|c| c != code);
+        crate::install::remove_light_voice(code, &voice.languages);
+        // Detecting needs two languages to choose between.
+        if voice.engine == SpeechEngineKind::Light && (voice.language == code || voice.languages.len() < 2) {
+            voice.language = voice.languages.first().cloned().unwrap_or_else(|| "en".into());
+        }
+        self.reload_voice();
+    }
+
+    /// Goes back to the larger English model that is already on this PC.
+    fn use_moonshine(&mut self) {
+        let Some(model) = zdive_core::config::find_moonshine_medium() else { return };
+        let voice = &mut self.cfg_snapshot.voice;
+        voice.enabled = true;
+        voice.engine = SpeechEngineKind::Full;
+        voice.language = "en".into();
+        voice.stt_model_path = model;
+        self.reload_voice();
+    }
+
+    fn reload_voice(&mut self) {
+        self.commit_config(true);
+        self.voice_installed = crate::install::voice_ready(&self.cfg_snapshot.voice);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.ready = false;
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = "Loading voice…".into();
+        }
+    }
+
+    fn find_run(&self, id: &str) -> Option<&RunTrace> {
+        self.runs.iter().chain(&self.past_runs).find(|r| r.run_id == id)
+    }
+
+    fn run_task(&mut self, goal: &str) {
+        if self.live_status.running { return; }
+        self.text_steerer.reset();
+        self.goal_edit = TextEdit::new(goal);
+        self.submit_goal();
+    }
+
+    fn toggle_saved(&mut self, goal: &str) {
+        let saved = &mut self.cfg_snapshot.saved_tasks;
+        match saved.iter().position(|t| t == goal) {
+            Some(i) => { saved.remove(i); }
+            None => saved.push(goal.to_owned()),
+        }
+        self.commit_config(true);
+    }
+
+    fn clear_history(&mut self) {
+        self.past_runs.clear();
+        self.toast = crate::history::clear().err().map(|e| format!("{e:#}"));
     }
 
     fn set_ui_language(&mut self, code: &str) {
@@ -1207,65 +1254,20 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         )
 }
 
-fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.moonshine_installed && s.installing.is_none() {
+fn voice_banner(s: &CompanionState, k: &Kit) -> Option<El> {
+    if s.voice_installed && s.installing.is_none() {
         return None;
     }
     let content = if let Some(p) = s.installing {
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                text(format!("Installing Moonshine Medium STT · {p}%"))
-                    .font(inter_style(12.0, 500.0).lh(15.0))
-                    .color(text_primary()),
-            )
-            .child(
-                row()
-                    .w(160.0)
-                    .h(5.0)
-                    .radius(2.5)
-                    .fill(bg_hover())
-                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-            )
+        download_bar(p)
     } else {
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text("Moonshine Medium voice model not installed")
-                            .font(inter_style(12.5, 600.0).lh(16.0))
-                            .color(text_primary()),
-                    )
-                    .child(
-                        text(
-                            s.setup_error
-                                .clone()
-                                .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
-                        )
-                        .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_muted())
-                        .truncate(),
-                    ),
-            )
-            .child(
-                btn("Install Moonshine Medium")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut CompanionState| s.install_voice())
-                    .build(k)
-                    .key("banner-install-moonshine"),
-            )
+        row().w_full().items_center().justify_between().gap(12.0)
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                .child(text("Add your voice").font(inter_style(13.5, 620.0).lh(18.0)).color(text_primary()))
+                .child(text(s.setup_error.clone().unwrap_or_else(||
+                    "Small voice packs for 75 languages. Speech stays on this PC.".into()))
+                    .font(inter_style(12., 430.0).lh(16.0)).color(text_muted()).truncate()))
+            .child(light_voice_button(s, k, "banner-install-voice"))
     };
 
     Some(
@@ -1295,11 +1297,11 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         welcome(s, page, &k)
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full();
-        if let Some(banner) = moonshine_prompt_banner(s, &k) {
+        if let Some(banner) = voice_banner(s, &k) {
             main_col = main_col.child(banner);
         }
         main_col = main_col.child(match s.tab {
-            ActiveTab::Timeline if (s.home && !s.live_status.running) || s.runs.is_empty() => shell::home(s, &k),
+            ActiveTab::Timeline if (s.home && !s.live_status.running) || s.runs.is_empty() && s.selected_run_id.is_none() => shell::home(s, &k),
             ActiveTab::Timeline => rise_page("thread", col().w_full().grow(1.).shrink().min_h(0.)
                 .child(build_timeline_pane(s, &k))
                 .child(build_top_composer(s, &k))),
@@ -1307,7 +1309,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
             ActiveTab::Tests => build_timeline_pane(s, &k),
             ActiveTab::Guide => rise_page("guide", pages::guide(s)),
             ActiveTab::About => rise_page("about", pages::about(s)),
-            ActiveTab::History => rise_page("history", shell::history(s)),
+            ActiveTab::History => rise_page("history", shell::history(s, &k)),
         });
         row().w_full().grow(1.).shrink().min_h(0.).child(shell::rail(s)).child(main_col)
     };
@@ -1450,7 +1452,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     let selected = s
         .selected_run_id
         .as_deref()
-        .and_then(|id| s.runs.iter().find(|r| r.run_id == id))
+        .and_then(|id| s.find_run(id))
         .or_else(|| s.runs.last());
 
     let Some(run) = selected else {
@@ -1459,6 +1461,8 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
 
     let run_id = run.run_id.clone();
     let json_id = run_id.clone();
+    let (again, save) = (run.goal.clone(), run.goal.clone());
+    let saved = s.cfg_snapshot.saved_tasks.contains(&run.goal);
     let state = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
     let is_latest = s.runs.last().is_some_and(|l| l.run_id == run.run_id);
     let shown_model = if is_latest && run.model != s.cfg_snapshot.model {
@@ -1476,15 +1480,19 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                 if let Some(ref d) = s.deps { d.new_session_signal.store(true, Ordering::SeqCst); }
                 s.home = true;
             }).build(k).key("new-session-btn"))
+        .child(btn("Run again").disabled(s.live_status.running)
+            .on_press(move |s: &mut CompanionState| s.run_task(&again)).build(k).key("run-again"))
+        .child(btn(if saved { "Saved" } else { "Save task" }).variant(if saved { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
+            .on_press(move |s: &mut CompanionState| s.toggle_saved(&save)).build(k).key("save-task"))
         .child(btn(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
         .child(btn("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
             .on_press(move |s: &mut CompanionState| {
-                if let Some(r) = s.runs.iter().find(|r| r.run_id == run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
+                if let Some(r) = s.find_run(&run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
             }).build(k).key("copy-md"))
         .child(btn("JSON").variant(ButtonVariant::GhostMuted)
             .on_press(move |s: &mut CompanionState| {
-                if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "JSON"); }
+                if let Some(r) = s.find_run(&json_id) { s.copy_text(&r.to_json_pretty(), "JSON"); }
             }).build(k).key("copy-json"));
 
     // Long sessions stay smooth: only the newest part of a run is laid out.
@@ -1572,7 +1580,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut CompanionState| {
-                                if let Some(ev) = s.runs.iter().flat_map(|r| &r.events).find(|e| e.id == event_id) {
+                                if let Some(ev) = s.runs.iter().chain(&s.past_runs).flat_map(|r| &r.events).find(|e| e.id == event_id) {
                                     s.copy_text(&ev.to_markdown(), &copy_lbl);
                                 }
                             })
@@ -1669,36 +1677,59 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
         .key(format!("{prefix}-{}", p.id))
 }
 
+fn megabytes(bytes: u64) -> String { format!("{} MB", bytes.div_ceil(1_000_000)) }
+
+fn download_bar(percent: u8) -> El {
+    row().w_full().items_center().justify_between().gap(16.)
+        .child(rune::text(trf("Downloading voice pack: {}%", &percent.to_string())).font(inter_style(13., 600.)).color(text_primary()))
+        .child(row().w(280.).h(6.).radius(3.).fill(bg_hover())
+            .child(el().h(6.).radius(3.).fill(accent()).animated_width(2.8 * percent as f32, rune::Spring::new(0.4, 0.))))
+}
+
+/// One click to a working microphone in the most likely language.
+fn light_voice_button(s: &CompanionState, k: &Kit, key: &'static str) -> El {
+    let code = s.suggested_voice();
+    let name = tiny::LANGUAGES.iter().find(|l| l.code == code).map_or(code, |l| l.name);
+    let size = crate::install::light_voice_bytes(code);
+    let label = if size == 0 { trf("Use {}", name) } else { trf("Install {}", &format!("{name}  ·  {}", megabytes(size))) };
+    btn(label).variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+        .on_press(move |s: &mut CompanionState| s.choose_voice(code)).build(k).key(key)
+}
+
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing Moonshine Medium  ·  {p}%")))
-            .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
-                .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
+        return panel.child(row().w(480.).child(download_bar(p)));
     }
-    if s.voice_ui.ready && s.moonshine_installed {
-        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
-    }
-    if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
-        || s.voice_ui.backend_label.starts_with("Loading")) {
-        return panel.child(field_label("Checking speech files…"));
+    if s.voice_installed && s.voice_ui.last_error.is_none() {
+        return panel.child(field_label(&if s.voice_ui.ready {
+            trf("{} is ready on this computer.", &s.voice_ui.backend_label)
+        } else {
+            tr("Checking speech files…").into_owned()
+        }));
     }
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
     }
-    let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
-        && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
-    let label = if s.setup_error.is_some() {
-        "Retry Moonshine download"
-    } else if runtime_ready {
-        "Install Moonshine Medium  ·  282 MB"
+    panel.child(light_voice_button(s, k, "install-voice"))
+        .child(field_label("Small voice packs for 75 languages. Speech stays on this PC."))
+}
+
+/// The larger English recognizer, for people who prefer it over the light packs.
+fn larger_voice(s: &CompanionState, k: &Kit) -> El {
+    let active = s.cfg_snapshot.voice.engine == SpeechEngineKind::Full;
+    let action = if active && s.voice_installed {
+        pill_badge("In use", accent())
+    } else if moonshine_medium_installed() {
+        btn("Use").on_press(|s: &mut CompanionState| s.use_moonshine()).build(k).key("use-moonshine")
     } else {
-        "Install Moonshine Medium  ·  333 MB"
+        btn("Install (333 MB)").disabled(s.installing.is_some())
+            .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-moonshine")
     };
-    panel.child(btn(label)
-        .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
-        .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries"))
+    section_card("Larger English model", row().w_full().gap(16.).items_center().justify_between()
+        .child(text("Moonshine Medium. English only, a bigger download and more memory.")
+            .font(inter_style(12.5, 430.).lh(18.)).color(text_muted()).wrap().grow(1.).shrink().min_w(0.))
+        .child(action))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -2361,7 +2392,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers", "Updates", "Language"].map(|l| tr(l).into_owned()), Some(s.settings_page))
             .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
         .child(match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
+            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k)).child(larger_voice(s, k))
                 .child(btn("Review setup").variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
@@ -3085,6 +3116,18 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "language" => { state.tab = ActiveTab::Models; state.settings_page = 5; }
         "guide" => state.tab = ActiveTab::Guide,
         "about" => state.tab = ActiveTab::About,
+        "voices" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 5;
+            state.cfg_snapshot.voice.languages = vec!["bn".into(), "en".into(), "hi".into()];
+            state.cfg_snapshot.voice.language = "auto".into();
+        }
+        "novoice" => { state.home = true; state.voice_ui.listening = false; state.voice_installed = false; }
+        "saved" => {
+            state.home = true;
+            state.voice_ui.listening = false;
+            state.cfg_snapshot.saved_tasks = vec!["Open my mail and read the newest one".into(), "Start a 25 minute timer".into()];
+        }
         s if s.starts_with("splash") => state.splash = Some(s[6..].parse().unwrap_or(1.6)),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),

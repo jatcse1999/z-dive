@@ -330,6 +330,18 @@ pub fn has_actionable_text(raw: &str) -> bool {
     has_actionable_content(&words)
 }
 
+/// A whole utterance that means "stop", in the languages the voice packs cover best. Only finished
+/// sentences are compared outside English, because several of these also begin longer ones.
+pub fn is_stop_phrase(raw: &str) -> bool {
+    let clean = raw.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || "।。！？،؟¡¿…".contains(c)).to_lowercase();
+    matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that"
+        | "থামো" | "থাম" | "থামুন" | "থামাও" | "বন্ধ করো" | "বন্ধ করুন" | "বাতিল" | "বাতিল করো"
+        | "रुको" | "रुकिए" | "रोको" | "बंद करो" | "रद्द करो" | "رکو" | "روکو" | "بند کرو"
+        | "detente" | "basta" | "alto" | "cancela" | "cancelar" | "pare" | "parar" | "arrête" | "arrêtez" | "annule" | "annuler"
+        | "stopp" | "abbrechen" | "fermati" | "annulla" | "стоп" | "отмена" | "توقف" | "قف" | "إلغاء" | "iptal"
+        | "berhenti" | "batal" | "停" | "停止" | "取消" | "止めて" | "キャンセル" | "멈춰" | "취소")
+}
+
 /// Classifies an utterance or partial transcript into its Dive 2 steering signal.
 pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     let clean = raw

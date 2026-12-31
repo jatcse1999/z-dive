@@ -12,7 +12,9 @@ Tell your Windows PC what to do, by voice or text, and watch it happen. Zdive op
 - **Takes corrections.** Speak again while it works and it changes the same task. Press **Esc** to stop.
 - **Uses your account.** Sign in with ChatGPT (Codex), Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro or Pi, or add an OpenAI, Anthropic or Gemini API key. Your provider's limits and charges apply.
 - **Speaks your language.** The app comes in English, বাংলা, हिन्दी and Español. You can add another language with one JSON file.
-- **Listens on your PC.** Speech is turned into text locally. English uses a small, fast model. An optional 620 MB pack adds other languages, including Bangla and Hindi.
+- **Listens on your PC.** Speech is turned into text locally by [tinyasr](https://github.com/dkaraush/tinyasr). 75 languages, including Bangla and Hindi, in packs of 30 to 40 MB. Add several and Zdive can detect which one you speak.
+- **Types for you.** Press **Alt+Shift+D** and speak. Your words are typed into the app you are using, with no AI account involved.
+- **Remembers your tasks.** Save a task to the home screen, run it again with one click, and find finished tasks in History after a restart.
 
 | | |
 | --- | --- |
@@ -30,9 +32,9 @@ Zdive installs to `%LOCALAPPDATA%\Programs\Zdive`. Settings are in `%APPDATA%\Zd
 
 ## Privacy
 
-Zdive sends your command, screen text and sometimes screenshots to the AI provider you choose. Close banking, password and private pages before you start a task. API keys are stored in your local settings file.
+Zdive sends your command, screen text and sometimes screenshots to the AI provider you choose. Close banking, password and private pages before you start a task. API keys are stored in your local settings file. History is a file beside it; you can clear it or turn it off on the History page.
 
-## Add a language
+## Add an app language
 
 1. Open **Settings → Language → Create template**. The language folder opens with `template.json`.
 2. Set `code` and `name`, then translate the lines under `strings`. Lines left empty stay in English.

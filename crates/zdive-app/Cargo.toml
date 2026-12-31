@@ -18,6 +18,7 @@ zdive-uia.workspace = true
 zdive-voice.workspace = true
 chrono.workspace = true
 clap.workspace = true
+flate2 = "1"
 fontdue.workspace = true
 parking_lot.workspace = true
 rune.workspace = true

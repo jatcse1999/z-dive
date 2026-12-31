@@ -1,6 +1,7 @@
 mod dependencies;
 mod updates;
 mod package;
+mod history;
 mod i18n;
 mod install;
 mod companion;
@@ -247,6 +248,10 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     }
 
     let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    voice.set_dictation_sink(|text| {
+        notch::wait_for_modifiers();
+        if let Err(e) = zdive_cursor::input::type_unicode_text(text) { tracing::warn!("Dictation: {e:#}"); }
+    });
     let installed_names: Vec<String> = apps
         .search(None, 200)
         .into_iter()
@@ -336,7 +341,14 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
             }
             notch::wake();
             let config = settings.read().clone();
-            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
+            let keep_history = config.keep_history;
+            let result = runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await;
+            if let (true, Some(run)) = (keep_history, runner.traces.runs().into_iter().max_by_key(|r| r.finished_at)) {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = history::record(&run) { tracing::warn!("Could not save the task history: {e:#}"); }
+                });
+            }
+            match result {
                 Ok(outcome) => {
                     active_session = Some(outcome);
                     notch::wake();

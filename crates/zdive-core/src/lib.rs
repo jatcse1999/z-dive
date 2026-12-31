@@ -6,7 +6,7 @@ pub mod trace;
 
 pub use config::{
     find_moonshine_medium, moonshine_medium_installed, AppConfig, ByokConfig, HotkeyConfig,
-    NotchMode, ProviderKind, ReasoningEffort, VoiceConfig, VoiceFeedbackMode,
+    NotchMode, ProviderKind, ReasoningEffort, SpeechEngineKind, VoiceConfig, VoiceFeedbackMode,
 };
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{

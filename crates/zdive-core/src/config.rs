@@ -173,6 +173,9 @@ pub struct HotkeyConfig {
     /// Hold-to-select Dive Lens visual selection hotkey (default: "Alt+Shift+L")
     #[serde(default = "default_lens_hotkey")]
     pub dive_lens: String,
+    /// Types what you say into the focused app instead of giving Zdive a task.
+    #[serde(default = "default_dictation_hotkey")]
+    pub dictation: String,
 }
 
 impl Default for HotkeyConfig {
@@ -181,8 +184,13 @@ impl Default for HotkeyConfig {
             toggle_notch: "Alt+Shift+Space".to_string(),
             emergency_stop: "Escape".to_string(),
             dive_lens: default_lens_hotkey(),
+            dictation: default_dictation_hotkey(),
         }
     }
+}
+
+fn default_dictation_hotkey() -> String {
+    "Alt+Shift+D".into()
 }
 
 /// Half the logical processors, which is the physical core count on most PCs.
@@ -245,6 +253,17 @@ impl NotchMode {
     }
 }
 
+/// Which local recognizer turns speech into text. Settings saved before the light engine existed mean `Full`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechEngineKind {
+    /// tinyasr: 30-40 MB per language group.
+    Light,
+    /// transcribe.dll with a GGUF model.
+    #[default]
+    Full,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -260,7 +279,12 @@ pub struct VoiceConfig {
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
     pub vad_silence_ms: u64,
-    /// Spoken language as a Whisper code, or `auto`. Only the multilingual pack uses it.
+    #[serde(default)]
+    pub engine: SpeechEngineKind,
+    /// Languages the user has added to the light engine; `auto` chooses between these.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Spoken language code, or `auto`.
     #[serde(default = "default_language")]
     pub language: String,
     pub n_threads: i32,
@@ -282,7 +306,7 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+            .unwrap_or_default();
         let pack = PathBuf::from(&local_app_data).join(r"Zdive-Computer\voice-0.6");
         let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
         let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
@@ -290,16 +314,7 @@ impl Default for VoiceConfig {
         let dll = pack.join("transcribe.dll");
         let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
         let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
+        let transcribe_dll_path = format!(r"{local_app_data}\Handy\transcribe.dll");
         let stt_model_path = if let Some(ms) = find_moonshine_medium() {
             ms
         } else if let Some(q8) = find_handy_q8_nemotron() {
@@ -307,7 +322,7 @@ impl Default for VoiceConfig {
         } else if installed && legacy_model.is_file() {
             legacy_model.to_string_lossy().into_owned()
         } else {
-            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+            moonshine_pack.to_string_lossy().into_owned()
         };
         Self {
             enabled: true,
@@ -315,9 +330,11 @@ impl Default for VoiceConfig {
             input_device: None,
             transcribe_dll_path: if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
             stt_model_path,
-            vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+            vad_model_path: vad.to_string_lossy().into_owned(),
             steer_word_stride: 3,
             vad_silence_ms: 620,
+            engine: SpeechEngineKind::Light,
+            languages: Vec::new(),
             language: default_language(),
             n_threads: speech_threads(),
             use_vulkan: false,
@@ -327,6 +344,11 @@ impl Default for VoiceConfig {
             feedback_mode: VoiceFeedbackMode::Silent,
         }
     }
+}
+
+/// Where the light engine keeps its unpacked language packs.
+pub fn light_voice_folder() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Zdive-Computer").join("voice-light")
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
@@ -439,6 +461,12 @@ pub struct AppConfig {
     /// Interface language code (`en` uses the built-in text).
     #[serde(default = "default_language")]
     pub ui_language: String,
+    /// Tasks pinned to the home screen.
+    #[serde(default)]
+    pub saved_tasks: Vec<String>,
+    /// Keep finished tasks on this PC between launches.
+    #[serde(default = "default_true")]
+    pub keep_history: bool,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -465,6 +493,8 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             ui_language: default_language(),
+            saved_tasks: Vec::new(),
+            keep_history: true,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),

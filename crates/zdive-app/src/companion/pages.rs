@@ -1,4 +1,6 @@
 //! Splash screen, "How to use" guide and the author profile.
+use zdive_core::SpeechEngineKind;
+use zdive_voice::tiny;
 use super::*;
 
 const AUTHOR: &str = "Jobayet Ahmmed";
@@ -94,7 +96,7 @@ pub(super) fn guide(s: &CompanionState) -> El {
         .child(step(1, "Connect an AI account",
             "Open Settings, then Providers. Pick ChatGPT (Codex), Claude Code or another provider and sign in. You can use an API key instead."))
         .child(step(2, "Install voice, or just type",
-            "Settings, then Voice, downloads the speech pack (about 318 MB). For other languages open Settings, then Language. You can skip voice and type."))
+            "Open Settings, then Language, and add the languages you speak (30 to 40 MB each). You can skip voice and type."))
         .child(step(3, "Give a task",
             &trf("Press {} and speak, or type in the box at the bottom of the window.", &mic)))
         .child(step(4, "Watch, correct or stop",
@@ -112,6 +114,7 @@ pub(super) fn guide(s: &CompanionState) -> El {
     }
     let keys = col().w_full().gap(8.)
         .child(key_row(&mic, "Turn the microphone on or off"))
+        .child(key_row(&hotkeys.dictation, "Dictate: type what you say into the app you are using. Press again to stop"))
         .child(key_row("Esc", "Stop the current task"))
         .child(key_row(&hotkeys.dive_lens, "Dive Lens: pin the control under your pointer, then ask about it"))
         .child(key_row("“Scratch that”", "Drop the current task and go back to the previous one"));
@@ -173,11 +176,6 @@ pub(super) fn about(s: &CompanionState) -> El {
         .child(field_label(s.toast.as_deref().unwrap_or("")))
 }
 
-/// Speech languages offered for the multilingual pack, as Whisper codes.
-const SPEECH: [(&str, &str); 18] = [("auto", "Detect"), ("bn", "বাংলা"), ("hi", "हिन्दी"), ("ur", "اردو"), ("ar", "العربية"),
-    ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"), ("pt", "Português"), ("it", "Italiano"), ("ru", "Русский"),
-    ("tr", "Türkçe"), ("id", "Indonesia"), ("ta", "தமிழ்"), ("vi", "Tiếng Việt"), ("ja", "日本語"), ("ko", "한국어"), ("zh", "中文")];
-
 fn choice(key: String, name: &str, on: bool, order: usize, pick: impl Fn(&mut CompanionState) + 'static) -> El {
     shell::rise(row().key(key).h(46.).px(18.).gap(10.).items_center().radius(23.)
         .fill(if on { accent() } else { bg_elevated() }).hover_scale(1.04).press_scale(0.95)
@@ -192,24 +190,37 @@ pub(super) fn language(s: &CompanionState, k: &Kit) -> El {
         let pick = code.clone();
         ui = ui.child(choice(format!("ui-{code}"), name, *code == shown, i, move |s| s.set_ui_language(&pick)));
     }
-    let spoken = s.cfg_snapshot.voice.language.as_str();
-    let ready = crate::install::multilingual_path().is_ok_and(|p| p.is_file());
-    let mut speech = row().w_full().flex_wrap().gap(10.)
-        .child(choice("speech-en".into(), "English (fastest)", spoken == "en", 0, |s| s.set_speech_language("en")));
-    for (i, (code, name)) in SPEECH.into_iter().enumerate() {
-        speech = speech.child(choice(format!("speech-{code}"), name, spoken == code, i + 1, move |s| s.set_speech_language(code))
-            .opacity(if ready { 1. } else { 0.45 }));
+    let cfg = &s.cfg_snapshot.voice;
+    let light = cfg.engine == SpeechEngineKind::Light;
+    let mut mine = row().w_full().flex_wrap().gap(10.);
+    if cfg.languages.len() > 1 {
+        mine = mine.child(choice("speech-auto".into(), &tr("Detect automatically"), light && cfg.language == "auto", 0, |s| s.choose_voice("auto")));
     }
-    let mut voice = col().w_full().gap(14.).child(speech)
-        .child(line("Other languages run on this PC with a larger model. They answer after you pause, not while you speak.", 12.5, 400., text_muted()).wrap());
-    if let Some(p) = s.installing {
-        voice = voice.child(rune::text(trf("Downloading voice pack: {}%", &p.to_string())).font(inter_style(12.5, 600.)).color(accent()))
-            .child(row().w(320.).h(6.).radius(3.).fill(bg_elevated())
-                .child(el().h(6.).radius(3.).fill(accent()).animated_width(3.2 * p as f32, rune::Spring::new(0.4, 0.))));
-    } else if !ready {
-        voice = voice.child(row().child(btn("Download multilingual voice pack (620 MB)").variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Large).on_press(|s: &mut CompanionState| s.install_multilingual()).build(k).key("install-multi")));
+    let known = |code: &str| tiny::LANGUAGES.iter().find(|l| l.code == code);
+    for (i, language) in cfg.languages.iter().filter_map(|c| known(c)).enumerate() {
+        let code = language.code;
+        mine = mine.child(row().gap(2.).items_center()
+            .child(choice(format!("speech-{code}"), language.name, light && cfg.language == code, i + 1, move |s| s.choose_voice(code)))
+            .child(btn("Remove").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
+                .on_press(move |s: &mut CompanionState| s.remove_voice(code)).build(k).key(format!("remove-{code}"))));
     }
+    let mut voice = col().w_full().gap(14.);
+    if !cfg.languages.is_empty() { voice = voice.child(mine); }
+    if let Some(p) = s.installing { voice = voice.child(download_bar(p)); }
+    let left: Vec<_> = tiny::LANGUAGES.iter().filter(|l| !cfg.languages.iter().any(|c| c == l.code)).collect();
+    let shown_now = if s.all_voices { left.len() } else { 14 };
+    let mut more = row().w_full().flex_wrap().gap(8.);
+    for language in left.iter().take(shown_now) {
+        let code = language.code;
+        more = more.child(row().key(format!("add-{code}")).px(14.).py(8.).radius(17.).fill(bg_elevated()).border(1., border_subtle())
+            .hover(bg_hover()).press_scale(0.96).opacity(if s.installing.is_some() { 0.5 } else { 1. })
+            .on_press(move |s: &mut CompanionState| s.choose_voice(code))
+            .child(rune::text(format!("+  {}", language.name)).font(TextStyle::new(12.5, 560.).lh(18.)).color(text_primary())));
+    }
+    voice = voice.child(line("Add a language (30 to 40 MB each). Speech stays on this PC.", 12.5, 400., text_muted()).wrap()).child(more)
+        .child(row().child(btn(if s.all_voices { "Show fewer" } else { "Show all 75 languages" }).variant(ButtonVariant::GhostMuted)
+            .on_press(|s: &mut CompanionState| s.all_voices = !s.all_voices).build(k).key("all-voices")))
+        .child(line("English tasks start while you speak. Other languages start when you finish the sentence.", 12.5, 400., text_muted()).wrap());
     if let Some(error) = &s.setup_error { voice = voice.child(rune::text(error.clone()).wrap().color(danger())); }
     let own = col().w_full().gap(12.)
         .child(line("Create the template, translate the lines, save it with your language code as the file name, then press Reload.", 12.5, 400., text_muted()).wrap())
